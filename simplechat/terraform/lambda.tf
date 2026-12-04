@@ -54,6 +54,26 @@ resource "aws_iam_role_policy" "chat_lambda_bedrock" {
   policy = data.aws_iam_policy_document.chat_lambda_bedrock.json
 }
 
+# Read the secret metadata only; the key is never read by Terraform.
+data "aws_secretsmanager_secret" "gemini" {
+  count = startswith(var.model_id, "gemini-") ? 1 : 0
+  name  = "${var.project_name}/gemini-api-key"
+}
+
+resource "aws_iam_role_policy" "chat_lambda_gemini" {
+  count = length(data.aws_secretsmanager_secret.gemini)
+  name  = "gemini-secret-read"
+  role  = aws_iam_role.chat_lambda.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "secretsmanager:GetSecretValue"
+      Resource = data.aws_secretsmanager_secret.gemini[0].arn
+    }]
+  })
+}
+
 # ロググループを Terraform で管理し、保持期間を設定する。
 # （Lambda 任せで自動作成させると、terraform destroy 後もログが残る）
 resource "aws_cloudwatch_log_group" "chat_lambda" {
@@ -82,15 +102,19 @@ resource "aws_lambda_function" "chat" {
   source_code_hash = data.archive_file.chat_lambda.output_base64sha256
 
   environment {
-    variables = {
-      MODEL_ID                = var.model_id
-      SHARED_BEDROCK_ROLE_ARN = var.shared_bedrock_role_arn
-    }
+    variables = merge(
+      {
+        MODEL_ID                = var.model_id
+        SHARED_BEDROCK_ROLE_ARN = var.shared_bedrock_role_arn
+      },
+      { for secret in data.aws_secretsmanager_secret.gemini : "GEMINI_SECRET_ARN" => secret.arn },
+    )
   }
 
   depends_on = [
     aws_iam_role_policy_attachment.chat_lambda_basic,
     aws_iam_role_policy.chat_lambda_bedrock,
+    aws_iam_role_policy.chat_lambda_gemini,
     aws_cloudwatch_log_group.chat_lambda,
   ]
 }
