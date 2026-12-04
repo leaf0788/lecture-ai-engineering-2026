@@ -6,6 +6,8 @@ import re  # 正規表現モジュールをインポート
 from datetime import datetime, timedelta, timezone
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 
 # Lambda コンテキストからリージョンを抽出する関数
@@ -22,6 +24,77 @@ bedrock_region = None
 
 # モデルID
 MODEL_ID = os.environ.get("MODEL_ID", "us.amazon.nova-lite-v1:0")
+GEMINI_SECRET_ARN = os.environ.get("GEMINI_SECRET_ARN", "")
+gemini_api_key = None
+
+
+class GeminiError(Exception):
+    """Only controlled diagnostics, never credentials or provider bodies."""
+
+
+class NoGeminiRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def invoke_gemini(messages, context):
+    global gemini_api_key
+    if not GEMINI_SECRET_ARN:
+        raise GeminiError("Gemini secret is not configured")
+    if not re.fullmatch(r"gemini-[A-Za-z0-9.-]+", MODEL_ID):
+        raise GeminiError("Invalid Gemini model ID")
+
+    if gemini_api_key is None:
+        try:
+            region = extract_region_from_arn(context.invoked_function_arn)
+            client = boto3.client("secretsmanager", region_name=region, config=Config(
+                connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1}
+            ))
+            value = client.get_secret_value(SecretId=GEMINI_SECRET_ARN).get("SecretString")
+        except Exception:
+            raise GeminiError("Secrets Manager lookup failed") from None
+        if (not isinstance(value, str) or not re.fullmatch(r"[!-~]+", value)
+                or value.startswith(("{", "["))):
+            raise GeminiError("Expected a plain API key in SecretString")
+        gemini_api_key = value
+
+    payload = {
+        "contents": [
+            {"role": "model" if m["role"] == "assistant" else "user",
+             "parts": [{"text": m["content"]}]}
+            for m in messages
+        ],
+        "generationConfig": {"maxOutputTokens": 512, "temperature": 0.7, "topP": 0.9},
+    }
+    request = Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_ID}:generateContent",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": gemini_api_key},
+        method="POST",
+    )
+    try:
+        with build_opener(NoGeminiRedirect()).open(request, timeout=15) as response:
+            result = json.loads(response.read())
+        parts = result["candidates"][0]["content"]["parts"]
+        answer = "".join(part["text"] for part in parts
+                         if isinstance(part, dict) and not part.get("thought")
+                         and isinstance(part.get("text"), str))
+        if not answer.strip():
+            raise GeminiError("Gemini returned no visible text")
+        usage = result.get("usageMetadata", {})
+        safe_usage = {field: usage[field] for field in
+                      ("promptTokenCount", "candidatesTokenCount", "totalTokenCount")
+                      if isinstance(usage, dict) and type(usage.get(field)) is int}
+        print("Gemini usage:", json.dumps(safe_usage))
+        return answer
+    except HTTPError as error:
+        status = error.code
+        error.close()
+        raise GeminiError(f"Gemini HTTP {status}") from None
+    except (TimeoutError, URLError, OSError):
+        raise GeminiError("Gemini network or timeout error") from None
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise GeminiError("Gemini response had no usable candidate") from None
 
 # ------------------------------------------------------------
 # 共有の Bedrock への切り替え
@@ -146,6 +219,18 @@ def parse_request(event):
 
 def lambda_handler(event, context):
     try:
+        # Gemini モードは Bedrock のクライアントや共有ロールを使わない
+        message, conversation_history = parse_request(event)
+        if GEMINI_SECRET_ARN or MODEL_ID.startswith("gemini-"):
+            print("Using model:", MODEL_ID if re.fullmatch(r"gemini-[A-Za-z0-9.-]+", MODEL_ID) else "invalid")
+            messages = [*conversation_history, {"role": "user", "content": message}]
+            answer = invoke_gemini(messages, context)
+            return make_response(200, {
+                "success": True,
+                "response": answer,
+                "conversationHistory": [*messages, {"role": "assistant", "content": answer}],
+            })
+
         # コンテキストから実行リージョンを取得し、クライアントを初期化
         global bedrock_client, bedrock_region
         if bedrock_client is None:
@@ -157,9 +242,6 @@ def lambda_handler(event, context):
 
         # event には、ログインのトークン（Authorization ヘッダー）やメールアドレスが
         # 含まれるため、ログにはそのまま書かない
-
-        # リクエストボディの解析
-        message, conversation_history = parse_request(event)
 
         print("Processing message:", message)
         print("Using model:", MODEL_ID)
@@ -240,9 +322,16 @@ def lambda_handler(event, context):
             "error": str(error)
         })
 
+    except GeminiError as error:
+        print("Gemini error:", str(error))
+        return make_response(502, {"success": False, "error": "Model service unavailable"})
+
     except Exception as error:
         # 詳しい内容はログにだけ書く（ロールの ARN などを画面に返さない）
-        print("Error:", str(error))
+        if GEMINI_SECRET_ARN or MODEL_ID.startswith("gemini-"):
+            print("Unexpected Gemini error:", type(error).__name__)
+        else:
+            print("Error:", str(error))
         return make_response(500, {
             "success": False,
             "error": "Internal server error"
