@@ -94,3 +94,13 @@ def test_regression_cases_are_well_formed():
         assert c["question"].strip()
         assert isinstance(c["expect_lecture"], int) and 1 <= c["expect_lecture"] <= 13
     json.dumps(cases, ensure_ascii=False)
+
+
+def test_case_fails_when_answer_cites_an_unretrieved_page(monkeypatch, capsys):
+    monkeypatch.setattr("app.retrieval.search", lambda *args, **kwargs: [HIT])
+    result = gate.run_case(agent_module.agent, CASE, fake_model("元の重みは固定します（第2回・PDF p.99）"))
+    assert result["retrieved"] == [(2, 52)]
+    assert not result["passed"]
+    assert {name for name, ok in result["checks"].items() if not ok} == {"cited_pages_retrieved"}
+    gate.print_case(result)
+    assert "出典のページ ✗" in capsys.readouterr().out
